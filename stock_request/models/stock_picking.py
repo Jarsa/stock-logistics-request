@@ -3,6 +3,8 @@
 
 from odoo import api, fields, models
 
+from .stock_move import ServerAllocations
+
 
 class StockPicking(models.Model):
     _inherit = "stock.picking"
@@ -35,6 +37,11 @@ class StockPicking(models.Model):
                 policies = requests.mapped("picking_policy")
                 picking.move_type = "direct" if "direct" in policies else "one"
         return res
+
+    def _prepare_return_move_default_values(self, move_id):
+        vals = super()._prepare_return_move_default_values(move_id)
+        vals["allocation_ids"] = ServerAllocations()
+        return vals
 
     def action_view_stock_request(self):
         """

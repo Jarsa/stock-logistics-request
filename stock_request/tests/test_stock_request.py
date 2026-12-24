@@ -2,12 +2,15 @@
 # Copyright 2022-2023 Tecnativa - Víctor Martínez
 # License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl-3.0).
 
+import json
 from collections import Counter
 
 from odoo import Command, exceptions, fields
 from odoo.tests import common, new_test_user
 
 from odoo.addons.base.tests.common import BaseCommon
+
+from ..models.stock_move import ServerAllocations
 
 
 class TestStockRequest(BaseCommon):
@@ -1582,7 +1585,7 @@ class TestStockRequestBase(TestStockRequest):
         self.assertEqual(stock_request.qty_in_progress, 2.0)
         self.assertEqual(stock_request.state, "open")
 
-    def test_push_into_request_location(self):
+    def _create_receipt_to_push(self):
         """The receipt goes to Input and a push moves it to the location of
         the request, as with stock_request_purchase in two steps."""
         self.warehouse.reception_steps = "two_steps"
@@ -1625,6 +1628,10 @@ class TestStockRequestBase(TestStockRequest):
             }
         )
         receipt.action_confirm()
+        return stock_request, receipt
+
+    def test_push_into_request_location(self):
+        stock_request, receipt = self._create_receipt_to_push()
         self._validate_picking(receipt, 5.0)
         self.assertEqual(stock_request.qty_done, 0.0)
         self.assertEqual(stock_request.qty_in_progress, 5.0)
@@ -1777,10 +1784,10 @@ class TestStockRequestBase(TestStockRequest):
     def _validate_with_backorder(self, picking, qty):
         picking.action_assign()
         picking.move_ids.write({"quantity": qty, "picked": True})
-        self.env["stock.backorder.confirmation"].with_context(
+        picking.env["stock.backorder.confirmation"].with_context(
             button_validate_picking_ids=[picking.id]
         ).create({"pick_ids": [Command.link(picking.id)]}).process()
-        return self.env["stock.picking"].search([("backorder_id", "=", picking.id)])
+        return picking.search([("backorder_id", "=", picking.id)])
 
     def test_picking_policy_backorder(self):
         self._create_stock_quant(self.product, self.ressuply_loc, 5.0)
@@ -1793,9 +1800,7 @@ class TestStockRequestBase(TestStockRequest):
 
     def test_picking_policy_as_stock_user(self):
         """A warehouse user without stock request groups processes the transfer"""
-        stock_user = new_test_user(
-            self.env, login="stock_user", groups="stock.group_stock_user"
-        )
+        stock_user = self._create_stock_user()
         self._create_stock_quant(self.product, self.ressuply_loc, 5.0)
         reference = self.env["stock.reference"].create({"name": "Test"})
         stock_request = self._create_policy_request("one", reference)
@@ -1821,10 +1826,153 @@ class TestStockRequestBase(TestStockRequest):
         move._action_confirm()
         self.assertEqual(move.picking_id, picking)
         self.assertEqual(picking.move_type, "one")
-        self._validate_picking(picking, 5.0)
+        backorder = self._validate_with_backorder(picking, 3.0)
         self.assertEqual(picking.state, "done")
-        self.assertEqual(picking.move_type, "one")
+        self.assertEqual((picking | backorder).mapped("move_type"), ["one", "one"])
+        self.assertEqual(len(backorder.move_ids), 2)
+        self._validate_picking(backorder, 2.0)
+        self.assertEqual(backorder.state, "done")
+        self.assertEqual(backorder.move_type, "one")
         self.assertEqual(stock_request.state, "done")
+
+    def _create_stock_user(self):
+        return new_test_user(
+            self.env, login="stock_user", groups="stock.group_stock_user"
+        )
+
+    def test_stock_user_backorder(self):
+        stock_request = self._create_open_request()
+        picking = stock_request.picking_ids.with_user(self._create_stock_user())
+        backorder = self._validate_with_backorder(picking, 3.0)
+        self.assertEqual(backorder.move_ids.allocation_ids.requested_product_qty, 2.0)
+        self.assertEqual(stock_request.qty_done, 3.0)
+        self.assertEqual(stock_request.qty_in_progress, 2.0)
+        self.assertEqual(stock_request.state, "open")
+        self._validate_picking(backorder, 2.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self.assertEqual(stock_request.qty_in_progress, 0.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_stock_user_split_transfer(self):
+        stock_request = self._create_open_request()
+        picking = stock_request.picking_ids.with_user(self._create_stock_user())
+        picking.action_assign()
+        picking.move_ids.quantity = 3.0
+        split = picking.browse(picking.action_split_transfer()["res_id"])
+        self.assertEqual(picking.move_ids.allocation_ids.requested_product_qty, 3.0)
+        self.assertEqual(split.move_ids.allocation_ids.requested_product_qty, 2.0)
+        self.assertEqual(stock_request.qty_in_progress, 5.0)
+        self._validate_picking(picking, 3.0)
+        self._validate_picking(split, 2.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_stock_user_return_and_exchange(self):
+        stock_request = self._create_open_request()
+        picking = stock_request.picking_ids.with_user(self._create_stock_user())
+        self._validate_picking(picking, 5.0)
+        return_picking = picking.browse(picking.action_return()["res_id"])
+        return_picking.action_return_all()
+        return_picking.action_confirm()
+        self._validate_picking(return_picking, 5.0)
+        self.assertEqual(stock_request.qty_done, 0.0)
+        exchange = picking.browse(return_picking.action_exchange()["res_id"])
+        self._validate_picking(exchange, 5.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_stock_user_push(self):
+        stock_request, receipt = self._create_receipt_to_push()
+        receipt = receipt.with_user(self._create_stock_user())
+        self._validate_picking(receipt, 5.0)
+        self.assertEqual(stock_request.qty_done, 0.0)
+        self.assertEqual(stock_request.qty_in_progress, 5.0)
+        push_picking = (stock_request.picking_ids - receipt).with_env(receipt.env)
+        self._validate_picking(push_picking, 5.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_stock_user_cannot_allocate(self):
+        """Only the allocations computed by the server when splitting, returning
+        or pushing a move skip the access rights"""
+        stock_request = self._create_open_request()
+        stock_user = self._create_stock_user()
+        request = stock_request.with_user(stock_user)
+        move = stock_request.move_ids.with_user(stock_user)
+        alloc_vals = {
+            "stock_request_id": stock_request.id,
+            "requested_product_uom_qty": 5.0,
+        }
+        allocation_ids = [Command.create(alloc_vals)]
+        move_vals = {
+            "product_id": self.product.id,
+            "product_uom_qty": 5.0,
+            "location_id": self.ressuply_loc.id,
+            "location_dest_id": self.warehouse.lot_stock_id.id,
+            "allocation_ids": allocation_ids,
+        }
+        vals_without_allocations = {
+            key: value for key, value in move_vals.items() if key != "allocation_ids"
+        }
+        picking_vals = {
+            "picking_type_id": self.warehouse.int_type_id.id,
+            "location_id": self.ressuply_loc.id,
+            "location_dest_id": self.warehouse.lot_stock_id.id,
+            "move_ids": [Command.create(move_vals)],
+        }
+        # What a client gets from copying a move and sends back
+        copied_vals = json.loads(json.dumps(move.copy_data(), default=str))
+        for name, action in {
+            "allocation": lambda: move.allocation_ids.create(
+                {**alloc_vals, "stock_move_id": move.id}
+            ),
+            "edit allocation": lambda: move.allocation_ids.write(
+                {"requested_product_uom_qty": 9.0}
+            ),
+            "move": lambda: move.create(move_vals),
+            "move from context": lambda: move.with_context(
+                default_allocation_ids=allocation_ids
+            ).create(vals_without_allocations),
+            "web_save new move": lambda: move.browse().web_save(move_vals, {}),
+            "web_save move": lambda: move.web_save(
+                {"allocation_ids": allocation_ids}, {}
+            ),
+            "move in transfer": lambda: move.picking_id.create(picking_vals),
+            "write move": lambda: move.write({"allocation_ids": allocation_ids}),
+            "copy move": lambda: move.copy(),
+            "copy move with allocations": lambda: move.copy(
+                {"product_uom_qty": 0.0, "allocation_ids": allocation_ids}
+            ),
+            "copied values": lambda: move.create(copied_vals),
+            "edit request": lambda: request.write({"product_uom_qty": 9.0}),
+            "cancel request": lambda: request.action_cancel(),
+        }.items():
+            with self.subTest(name), self.assertRaises(exceptions.AccessError):
+                action()
+                self.env.flush_all()
+        self.assertEqual(len(stock_request.allocation_ids), 1)
+        self.assertEqual(stock_request.state, "open")
+
+    def test_server_allocations_other_company(self):
+        """The allocations created with sudo also check the company"""
+        move = self._create_open_request().move_ids
+        vals_list = move.copy_data(
+            {
+                "allocation_ids": ServerAllocations(),
+                "company_id": self.company_2.id,
+                "location_id": self.ressuply_loc_2.id,
+                "location_dest_id": self.wh2.lot_stock_id.id,
+                "picking_type_id": self.wh2.int_type_id.id,
+                "warehouse_id": self.wh2.id,
+                "picking_id": False,
+                "rule_id": False,
+            }
+        )
+        self.assertTrue(vals_list[0]["allocation_ids"])
+        with self.assertRaisesRegex(
+            exceptions.ValidationError, "company of the stock request must match"
+        ):
+            move.create(vals_list)
 
     def test_picking_policy_chain_other_company(self):
         """The next move of the chain belongs to a company the user cannot access"""

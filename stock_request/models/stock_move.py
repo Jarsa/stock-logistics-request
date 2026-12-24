@@ -5,6 +5,15 @@ from odoo import Command, api, fields, models
 from odoo.exceptions import ValidationError
 
 
+class ServerAllocations(list):
+    """Allocation commands computed by the server for a split, a return or a push.
+
+    They are created with sudo, as warehouse users process the transfers without
+    having access to allocate. The type is the proof of their origin: whatever a
+    client sends (values, defaults or context) is deserialized as a plain list.
+    Never fill it with received values."""
+
+
 class StockMove(models.Model):
     _inherit = "stock.move"
 
@@ -64,13 +73,37 @@ class StockMove(models.Model):
                 )
             )
 
+    @api.model_create_multi
+    def create(self, vals_list):
+        vals_list = [dict(vals) for vals in vals_list]
+        server_allocations = [
+            vals.pop("allocation_ids")
+            if isinstance(vals.get("allocation_ids"), ServerAllocations)
+            else []
+            for vals in vals_list
+        ]
+        moves = super().create(vals_list)
+        for move, allocations in zip(moves, server_allocations, strict=True):
+            if allocations:
+                move.sudo().allocation_ids = allocations
+                move._check_company_stock_request()
+        return moves
+
     def copy_data(self, default=None):
         vals_list = super().copy_data(default)
         for move, vals in zip(self, vals_list, strict=True):
-            vals["allocation_ids"] = list(
-                vals.get("allocation_ids", [])
-            ) + move._prepare_copy_allocation_vals(vals)
+            given = vals.get("allocation_ids", [])
+            commands = [*given, *move._prepare_copy_allocation_vals(vals)]
+            # A plain copy, which any user can request, is not trusted
+            if isinstance(given, ServerAllocations):
+                commands = ServerAllocations(commands)
+            vals["allocation_ids"] = commands
         return vals_list
+
+    def _prepare_move_split_vals(self, qty):
+        vals = super()._prepare_move_split_vals(qty)
+        vals["allocation_ids"] = ServerAllocations()
+        return vals
 
     def _prepare_copy_allocation_vals(self, vals):
         """A copy of a done move (a return or a push) takes the quantity

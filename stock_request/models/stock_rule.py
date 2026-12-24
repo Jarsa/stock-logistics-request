@@ -3,6 +3,8 @@
 
 from odoo import api, models
 
+from .stock_move import ServerAllocations
+
 
 class StockRule(models.Model):
     _inherit = "stock.rule"
@@ -40,6 +42,11 @@ class StockRule(models.Model):
                 )
             ]
         return result
+
+    def _push_prepare_move_copy_values(self, move_to_copy):
+        vals = super()._push_prepare_move_copy_values(move_to_copy)
+        vals["allocation_ids"] = ServerAllocations()
+        return vals
 
     @api.model
     def run(self, procurements, raise_user_error=True):
